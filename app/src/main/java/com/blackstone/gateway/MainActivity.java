@@ -1,9 +1,13 @@
 package com.blackstone.gateway;
 
 import android.Manifest;
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -17,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.telephony.SmsManager;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.view.Gravity;
@@ -44,18 +49,18 @@ import java.util.concurrent.TimeUnit;
 public class MainActivity extends AppCompatActivity {
     private static MainActivity instance;
 
-    private EditText etUrl, etToken;
+    private EditText etUrl, etToken, etTestPhone;
     private Spinner spSimSelector, spLauncherStyle;
     private SwitchCompat vpnSwitch;
-    private TextView tvSwitchTitle, tvSwitchSub, tvServerBadge, tvSentCount, tvPayCount, tvConsole, tvBatteryStatus;
-    private Button btnSaveTest, btnBatteryFix, btnApplyIcon;
+    private TextView tvSwitchTitle, tvSwitchSub, tvServerBadge, tvLiveTicker, tvSentCount, tvPayCount, tvConsole, tvBatteryStatus;
+    private Button btnSaveTest, btnBatteryFix, btnApplyIcon, btnTestSms;
     private ImageView ivLauncherPreview;
     private LinearLayout vpnCard, batteryCard;
     private ScrollView consoleScrollView;
 
     private final List<SubscriptionInfo> availableSims = new ArrayList<>();
     private final Deque<String> consoleLines = new ArrayDeque<>();
-    private static final int MAX_CONSOLE_LINES = 45;
+    private static final int MAX_CONSOLE_LINES = 60;
 
     private int selectedSubId = -1;
     private int sentCount = 0;
@@ -105,7 +110,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(22), dp(18), dp(28));
+        root.setPadding(dp(18), dp(20), dp(18), dp(28));
         rootScrollView.addView(root);
 
         // HEADER
@@ -129,7 +134,7 @@ public class MainActivity extends AppCompatActivity {
         header.addView(tvSub);
 
         tvServerBadge = new TextView(this);
-        tvServerBadge.setText("⚪ SERVER: NOT CHECKED YET");
+        tvServerBadge.setText("⚪ SERVER: WAITING");
         tvServerBadge.setTextSize(11);
         tvServerBadge.setTypeface(Typeface.DEFAULT_BOLD);
         tvServerBadge.setTextColor(Color.parseColor("#CBD5E1"));
@@ -147,7 +152,7 @@ public class MainActivity extends AppCompatActivity {
         vpnCard = new LinearLayout(this);
         vpnCard.setOrientation(LinearLayout.HORIZONTAL);
         vpnCard.setGravity(Gravity.CENTER_VERTICAL);
-        vpnCard.setPadding(dp(18), dp(18), dp(18), dp(18));
+        vpnCard.setPadding(dp(18), dp(16), dp(18), dp(16));
         vpnCard.setBackground(createCardDrawable("#0E1626", "#1E293B"));
 
         LinearLayout switchMeta = new LinearLayout(this);
@@ -177,7 +182,7 @@ public class MainActivity extends AppCompatActivity {
 
         root.addView(vpnCard);
 
-        // BATTERY OPTIMIZATION WARNING CARD (FOR LOCK SCREEN / CLOSED APP 24/7)
+        // BATTERY CARD
         batteryCard = new LinearLayout(this);
         batteryCard.setOrientation(LinearLayout.HORIZONTAL);
         batteryCard.setGravity(Gravity.CENTER_VERTICAL);
@@ -227,7 +232,7 @@ public class MainActivity extends AppCompatActivity {
 
         root.addView(statsRow);
 
-        // GATEWAY CONFIGURATION CARD
+        // SITE & GATEWAY CONFIGURATION
         LinearLayout configBox = new LinearLayout(this);
         configBox.setOrientation(LinearLayout.VERTICAL);
         configBox.setPadding(dp(16), dp(16), dp(16), dp(16));
@@ -238,7 +243,6 @@ public class MainActivity extends AppCompatActivity {
         tvCfgTitle.setTextSize(11);
         tvCfgTitle.setTypeface(Typeface.DEFAULT_BOLD);
         tvCfgTitle.setTextColor(Color.parseColor("#38BDF8"));
-        tvCfgTitle.setLetterSpacing(0.05f);
         tvCfgTitle.setPadding(0, 0, 0, dp(8));
         configBox.addView(tvCfgTitle);
 
@@ -262,7 +266,7 @@ public class MainActivity extends AppCompatActivity {
         btnSaveTest.setTextColor(Color.WHITE);
         btnSaveTest.setTextSize(13);
         btnSaveTest.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
         btnParams.topMargin = dp(14);
         btnSaveTest.setLayoutParams(btnParams);
         btnSaveTest.setBackground(createPillDrawable("#2563EB", "#38BDF8"));
@@ -270,13 +274,53 @@ public class MainActivity extends AppCompatActivity {
 
         root.addView(configBox);
 
+        // DIRECT SIM TEST SMS CARD
+        LinearLayout testSmsBox = new LinearLayout(this);
+        testSmsBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams testParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        testParams.topMargin = dp(14);
+        testSmsBox.setLayoutParams(testParams);
+        testSmsBox.setPadding(dp(16), dp(14), dp(16), dp(14));
+        testSmsBox.setBackground(createCardDrawable("#0D1629", "#1E293B"));
+
+        TextView tvTestTitle = new TextView(this);
+        tvTestTitle.setText("DIRECT SIM SMS TEST (CHECK IF SIM CAN SEND)");
+        tvTestTitle.setTextSize(10.5f);
+        tvTestTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvTestTitle.setTextColor(Color.parseColor("#FBBF24"));
+        tvTestTitle.setPadding(0, 0, 0, dp(8));
+        testSmsBox.addView(tvTestTitle);
+
+        LinearLayout testRow = new LinearLayout(this);
+        testRow.setOrientation(LinearLayout.HORIZONTAL);
+        testRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        etTestPhone = createStyledInput("01XXXXXXXXX");
+        LinearLayout.LayoutParams tpParams = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        tpParams.rightMargin = dp(8);
+        etTestPhone.setLayoutParams(tpParams);
+        testRow.addView(etTestPhone);
+
+        btnTestSms = new Button(this);
+        btnTestSms.setText("SEND TEST");
+        btnTestSms.setTextColor(Color.BLACK);
+        btnTestSms.setTextSize(12);
+        btnTestSms.setTypeface(Typeface.DEFAULT_BOLD);
+        btnTestSms.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        btnTestSms.setPadding(dp(16), 0, dp(16), 0);
+        btnTestSms.setBackground(createPillDrawable("#F59E0B", "#FBBF24"));
+        testRow.addView(btnTestSms);
+
+        testSmsBox.addView(testRow);
+        root.addView(testSmsBox);
+
         // LAUNCHER ICON & NAME CUSTOMIZER CARD
         LinearLayout iconBox = new LinearLayout(this);
         iconBox.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams iconBoxParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         iconBoxParams.topMargin = dp(14);
         iconBox.setLayoutParams(iconBoxParams);
-        iconBox.setPadding(dp(16), dp(16), dp(16), dp(16));
+        iconBox.setPadding(dp(16), dp(14), dp(16), dp(14));
         iconBox.setBackground(createCardDrawable("#0D1629", "#1E293B"));
 
         TextView tvIconTitle = new TextView(this);
@@ -284,7 +328,6 @@ public class MainActivity extends AppCompatActivity {
         tvIconTitle.setTextSize(11);
         tvIconTitle.setTypeface(Typeface.DEFAULT_BOLD);
         tvIconTitle.setTextColor(Color.parseColor("#34D399"));
-        tvIconTitle.setLetterSpacing(0.05f);
         tvIconTitle.setPadding(0, 0, 0, dp(10));
         iconBox.addView(tvIconTitle);
 
@@ -293,14 +336,14 @@ public class MainActivity extends AppCompatActivity {
         iconRow.setGravity(Gravity.CENTER_VERTICAL);
 
         ivLauncherPreview = new ImageView(this);
-        LinearLayout.LayoutParams imgParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        LinearLayout.LayoutParams imgParams = new LinearLayout.LayoutParams(dp(44), dp(44));
         imgParams.rightMargin = dp(12);
         ivLauncherPreview.setLayoutParams(imgParams);
         ivLauncherPreview.setImageResource(aliasIcons[0]);
         iconRow.addView(ivLauncherPreview);
 
         spLauncherStyle = new Spinner(this);
-        spLauncherStyle.setLayoutParams(new LinearLayout.LayoutParams(0, dp(46), 1f));
+        spLauncherStyle.setLayoutParams(new LinearLayout.LayoutParams(0, dp(44), 1f));
         spLauncherStyle.setBackground(createCardDrawable("#050A14", "#10B981"));
         spLauncherStyle.setPadding(dp(12), 0, dp(12), 0);
         ArrayAdapter<String> iconAdapter = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, aliasLabels) {
@@ -322,25 +365,38 @@ public class MainActivity extends AppCompatActivity {
         btnApplyIcon.setTextColor(Color.WHITE);
         btnApplyIcon.setTextSize(12);
         btnApplyIcon.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams applyParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        applyParams.topMargin = dp(12);
+        LinearLayout.LayoutParams applyParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        applyParams.topMargin = dp(10);
         btnApplyIcon.setLayoutParams(applyParams);
         btnApplyIcon.setBackground(createPillDrawable("#059669", "#10B981"));
         iconBox.addView(btnApplyIcon);
 
         root.addView(iconBox);
 
-        // REAL-TIME 1-SECOND CONSOLE
+        // DEDICATED 1-SECOND LIVE TICKER BAR
         TextView tvConsoleTitle = new TextView(this);
-        tvConsoleTitle.setText("LIVE 1-SECOND ACTIVITY CONSOLE");
+        tvConsoleTitle.setText("SMS & ERROR LOGS (PERSISTENT)");
         tvConsoleTitle.setTextSize(11);
         tvConsoleTitle.setTypeface(Typeface.DEFAULT_BOLD);
         tvConsoleTitle.setTextColor(Color.parseColor("#94A3B8"));
-        tvConsoleTitle.setPadding(dp(4), dp(16), 0, dp(8));
+        tvConsoleTitle.setPadding(dp(4), dp(16), 0, dp(6));
         root.addView(tvConsoleTitle);
 
+        tvLiveTicker = new TextView(this);
+        tvLiveTicker.setText("[LIVE] Waiting for switch ON...");
+        tvLiveTicker.setTextSize(11);
+        tvLiveTicker.setTypeface(Typeface.MONOSPACE);
+        tvLiveTicker.setTextColor(Color.parseColor("#34D399"));
+        tvLiveTicker.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams tickerParams = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tickerParams.bottomMargin = dp(8);
+        tvLiveTicker.setLayoutParams(tickerParams);
+        tvLiveTicker.setBackground(createCardDrawable("#061B16", "#059669"));
+        root.addView(tvLiveTicker);
+
+        // PERSISTENT EVENT CONSOLE
         consoleScrollView = new ScrollView(this);
-        consoleScrollView.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(170)));
+        consoleScrollView.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(175)));
         consoleScrollView.setBackground(createCardDrawable("#030712", "#0F172A"));
         consoleScrollView.setPadding(dp(12), dp(12), dp(12), dp(12));
 
@@ -350,7 +406,7 @@ public class MainActivity extends AppCompatActivity {
         tvConsole.setTextColor(Color.parseColor("#38BDF8"));
         tvConsole.setLineSpacing(dp(3), 1f);
         consoleScrollView.addView(tvConsole);
-        addLog("[SYSTEM] Node ready.");
+        addLog("[SYSTEM] Node ready. Logs stay visible here.");
 
         root.addView(consoleScrollView);
 
@@ -377,12 +433,9 @@ public class MainActivity extends AppCompatActivity {
             public void onNothingSelected(AdapterView<?> parent) {}
         });
 
-        btnApplyIcon.setOnClickListener(v -> {
-            int pos = spLauncherStyle.getSelectedItemPosition();
-            applyLauncherStyle(pos, pref);
-        });
-
+        btnApplyIcon.setOnClickListener(v -> applyLauncherStyle(spLauncherStyle.getSelectedItemPosition(), pref));
         btnSaveTest.setOnClickListener(v -> saveAndTestConnection(pref));
+        btnTestSms.setOnClickListener(v -> sendDirectTestSms());
 
         requestAllPermissions();
         loadSimCards();
@@ -395,7 +448,7 @@ public class MainActivity extends AppCompatActivity {
                     SubscriptionInfo info = availableSims.get(position);
                     selectedSubId = info.getSubscriptionId();
                     pref.edit().putInt("selected_sub_id", selectedSubId).apply();
-                    addLog("[SIM] Selected: " + info.getDisplayName() + " (Slot " + (info.getSimSlotIndex() + 1) + ")");
+                    addLog("[SIM] Selected: " + info.getDisplayName() + " (Slot " + (info.getSimSlotIndex() + 1) + ", SubID=" + selectedSubId + ")");
                 }
             }
             @Override
@@ -418,18 +471,81 @@ public class MainActivity extends AppCompatActivity {
             if (isChecked) {
                 ContextCompat.startForegroundService(this, serviceIntent);
                 updateVpnUi(true);
-                addLog("[ENGINE] Master Switch ON • 24/7 active.");
+                addLog("[ENGINE] Master Switch ON • Polling every 4s.");
             } else {
                 stopService(serviceIntent);
                 updateVpnUi(false);
                 updateConnectionBadge(false, "Stopped", 0);
+                updateLiveTicker("Gateway stopped.");
                 addLog("[ENGINE] Master Switch OFF.");
             }
         });
 
-        boolean isAlreadyRunning = pref.getBoolean("service_running", false);
-        if (isAlreadyRunning) {
+        if (pref.getBoolean("service_running", false)) {
             vpnSwitch.setChecked(true);
+        }
+    }
+
+    private void sendDirectTestSms() {
+        String phone = etTestPhone.getText().toString().trim().replaceAll("[^0-9+]", "");
+        if (phone.length() < 11) {
+            Toast.makeText(this, "Enter 11-digit number like 01955069524", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            addLog("[TEST-SMS] SEND_SMS permission denied! Requesting...");
+            requestAllPermissions();
+            return;
+        }
+
+        String action = "com.blackstone.gateway.TEST_SMS_ACTION";
+        BroadcastReceiver testReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int code = getResultCode();
+                if (code == Activity.RESULT_OK) {
+                    addLog("[TEST-SMS] DELIVERED to " + phone + " ✅");
+                    Toast.makeText(MainActivity.this, "Test SMS Sent!", Toast.LENGTH_SHORT).show();
+                } else {
+                    addLog("[TEST-SMS] FAILED! ErrorCode=" + code);
+                    Toast.makeText(MainActivity.this, "Test SMS Failed! Code=" + code, Toast.LENGTH_LONG).show();
+                }
+                try { unregisterReceiver(this); } catch (Exception ignored) {}
+            }
+        };
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(testReceiver, new IntentFilter(action), Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(testReceiver, new IntentFilter(action));
+        }
+
+        try {
+            SmsManager mgr = null;
+            if (selectedSubId != -1) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    SmsManager def = getSystemService(SmsManager.class);
+                    if (def != null) mgr = def.createForSubscriptionId(selectedSubId);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    mgr = SmsManager.getSmsManagerForSubscriptionId(selectedSubId);
+                }
+            }
+            if (mgr == null) {
+                mgr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        ? getSystemService(SmsManager.class)
+                        : SmsManager.getDefault();
+            }
+
+            Intent i = new Intent(action);
+            i.setPackage(getPackageName());
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+            PendingIntent pi = PendingIntent.getBroadcast(this, 9999, i, flags);
+
+            addLog("[TEST-SMS] Sending test SMS to " + phone + " (SubID=" + selectedSubId + ")...");
+            mgr.sendTextMessage(phone, null, "Test OTP SMS from Gateway SIM.", pi, null);
+        } catch (Exception e) {
+            addLog("[TEST-SMS] EXCEPTION: " + e.getMessage());
         }
     }
 
@@ -486,11 +602,9 @@ public class MainActivity extends AppCompatActivity {
                     } else if (code == 401) {
                         setBadgeUi("🔴 TOKEN MISMATCH (HTTP 401)", "#450A0A", "#EF4444", "#FCA5A5");
                         addLog("[TEST-FAIL] HTTP 401: Secret Access Token mismatch!");
-                        Toast.makeText(this, "Secret Token Mismatch (401)", Toast.LENGTH_LONG).show();
                     } else {
                         setBadgeUi("🔴 SERVER ERROR (HTTP " + code + ")", "#450A0A", "#EF4444", "#FCA5A5");
                         addLog("[TEST-FAIL] HTTP " + code);
-                        Toast.makeText(this, "Server returned HTTP " + code, Toast.LENGTH_LONG).show();
                     }
                 });
             } catch (Exception e) {
@@ -499,7 +613,6 @@ public class MainActivity extends AppCompatActivity {
                     btnSaveTest.setText("SAVE & TEST CONNECTION");
                     setBadgeUi("🔴 CANNOT REACH SERVER", "#450A0A", "#EF4444", "#FCA5A5");
                     addLog("[TEST-ERR] " + e.getMessage());
-                    Toast.makeText(this, "Connection failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
                 });
             }
         }).start();
@@ -519,7 +632,7 @@ public class MainActivity extends AppCompatActivity {
         }
         pref.edit().putInt("launcher_style_idx", chosenIdx).apply();
         addLog("[ICON] Launcher changed to: " + aliasLabels[chosenIdx]);
-        Toast.makeText(this, "Launcher updated to \"" + aliasLabels[chosenIdx] + "\"! Home screen updates in a few seconds.", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "Launcher updated to \"" + aliasLabels[chosenIdx] + "\"!", Toast.LENGTH_LONG).show();
     }
 
     private void refreshBatteryBanner() {
@@ -556,6 +669,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadSimCards() {
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            addLog("[PERM] Waiting for READ_PHONE_STATE permission...");
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
@@ -588,6 +702,8 @@ public class MainActivity extends AppCompatActivity {
                     };
                     spSimSelector.setAdapter(adapter);
                     spSimSelector.setSelection(selectIndex);
+                } else {
+                    addLog("[SIM-WARN] No active SIM cards detected!");
                 }
             }
         }
@@ -597,6 +713,8 @@ public class MainActivity extends AppCompatActivity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         loadSimCards();
+        boolean smsGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED;
+        addLog(smsGranted ? "[PERM] SEND_SMS Granted ✅" : "[PERM-ERR] SEND_SMS Denied ❌");
     }
 
     private void updateVpnUi(boolean isConnected) {
@@ -619,6 +737,15 @@ public class MainActivity extends AppCompatActivity {
         int trackColor = active ? Color.parseColor("#0B3D2E") : Color.parseColor("#1E293B");
         vpnSwitch.setThumbTintList(ColorStateList.valueOf(thumbColor));
         vpnSwitch.setTrackTintList(ColorStateList.valueOf(trackColor));
+    }
+
+    public static void updateLiveTicker(String text) {
+        if (instance != null) {
+            new Handler(Looper.getMainLooper()).post(() -> {
+                String time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
+                instance.tvLiveTicker.setText("[" + time + "] " + text);
+            });
+        }
     }
 
     public static void updateConnectionBadge(boolean ok, String label, long pingMs) {
