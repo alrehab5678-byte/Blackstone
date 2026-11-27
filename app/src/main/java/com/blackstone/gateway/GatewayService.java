@@ -1,17 +1,20 @@
 package com.blackstone.gateway;
 
+import android.Manifest;
 import android.app.*;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.telephony.SmsManager;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 import okhttp3.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -26,9 +29,9 @@ import java.util.concurrent.TimeUnit;
 
 public class GatewayService extends Service {
     private final OkHttpClient client = new OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build();
 
@@ -37,10 +40,11 @@ public class GatewayService extends Service {
     private BroadcastReceiver smsSentReceiver;
     private static final String ACTION_SMS_SENT = "com.blackstone.gateway.SMS_SENT_ACTION";
     private static final Set<Integer> activeSmsIds = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<Integer> pendingAckIds = Collections.synchronizedSet(new HashSet<>());
 
     private volatile int tickCounter = 0;
-    private volatile String lastStatusSummary = "Initializing...";
-    private volatile boolean lastConnected = false;
+    private volatile String lastTickerText = "Initializing gateway...";
+    private volatile boolean lastErrorLogged = false;
 
     @Override
     public void onCreate() {
@@ -84,13 +88,14 @@ public class GatewayService extends Service {
             return;
         }
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        // Runs every 1 second so the Live Console shows status every second
+        // Live UI ticker runs every 1s; Server poll runs every 4s (firewall-safe)
         scheduler.scheduleWithFixedDelay(() -> {
             tickCounter++;
-            if (tickCounter % 2 == 1) {
+            if (tickCounter % 4 == 1) {
                 fetchAndSendPendingSms();
             } else {
-                MainActivity.log("[LIVE] " + lastStatusSummary);
+                int secLeft = 4 - ((tickCounter - 1) % 4);
+                MainActivity.updateLiveTicker(lastTickerText + " • Next poll " + secLeft + "s");
             }
         }, 200, 1000, TimeUnit.MILLISECONDS);
     }
@@ -102,10 +107,9 @@ public class GatewayService extends Service {
         int selectedSubId = pref.getInt("selected_sub_id", -1);
 
         if (serverUrl == null || serverUrl.trim().isEmpty()) {
-            lastConnected = false;
-            lastStatusSummary = "CONFIG ERROR: Endpoint URL empty";
+            lastTickerText = "CONFIG ERROR: Endpoint URL empty";
+            MainActivity.updateLiveTicker(lastTickerText);
             MainActivity.updateConnectionBadge(false, "URL Empty", 0);
-            MainActivity.log("[ERROR] " + lastStatusSummary);
             return;
         }
         serverUrl = serverUrl.trim().replaceAll("/+$", "");
@@ -123,22 +127,22 @@ public class GatewayService extends Service {
             int code = response.code();
 
             if (code == 401) {
-                lastConnected = false;
-                lastStatusSummary = "AUTH ERROR (401): Secret Token Mismatch";
+                lastTickerText = "AUTH ERROR (401): Token Mismatch";
+                MainActivity.updateLiveTicker(lastTickerText);
                 MainActivity.updateConnectionBadge(false, "Token Mismatch (401)", pingMs);
-                MainActivity.log("[API-401] Secret Token Mismatch!");
-                return;
-            } else if (code == 404) {
-                lastConnected = false;
-                lastStatusSummary = "ROUTE ERROR (404): API route missing";
-                MainActivity.updateConnectionBadge(false, "Route 404", pingMs);
-                MainActivity.log("[API-404] /api/device/sms/pending not found!");
+                if (!lastErrorLogged) {
+                    MainActivity.log("[API-401] Secret Token Mismatch!");
+                    lastErrorLogged = true;
+                }
                 return;
             } else if (code != 200) {
-                lastConnected = false;
-                lastStatusSummary = "SERVER ERROR (HTTP " + code + ")";
+                lastTickerText = "SERVER ERROR (HTTP " + code + ")";
+                MainActivity.updateLiveTicker(lastTickerText);
                 MainActivity.updateConnectionBadge(false, "HTTP " + code, pingMs);
-                MainActivity.log("[API-ERROR] Server HTTP " + code);
+                if (!lastErrorLogged) {
+                    MainActivity.log("[API-ERROR] Server HTTP " + code);
+                    lastErrorLogged = true;
+                }
                 return;
             }
 
@@ -146,10 +150,18 @@ public class GatewayService extends Service {
                 String jsonData = response.body().string();
                 JSONArray array = new JSONArray(jsonData);
 
-                lastConnected = true;
-                lastStatusSummary = "Connected (200 OK • " + pingMs + "ms) • Queue: " + array.length();
+                if (lastErrorLogged) {
+                    MainActivity.log("[RECOVERED] Server back online (200 OK)");
+                    lastErrorLogged = false;
+                }
+
+                lastTickerText = "Connected (200 OK • " + pingMs + "ms) • Queue: " + array.length();
+                MainActivity.updateLiveTicker(lastTickerText);
                 MainActivity.updateConnectionBadge(true, "Connected (" + pingMs + "ms)", pingMs);
-                MainActivity.log("[SYNC] " + lastStatusSummary);
+
+                if (array.length() > 0) {
+                    MainActivity.log("[QUEUE] Found " + array.length() + " SMS to send!");
+                }
 
                 for (int i = 0; i < array.length(); i++) {
                     JSONObject obj = array.getJSONObject(i);
@@ -161,7 +173,7 @@ public class GatewayService extends Service {
                     activeSmsIds.add(id);
 
                     phone = normalizePhoneForSim(phone);
-                    MainActivity.log("[SENDING] OTP SMS #" + id + " -> " + phone);
+                    MainActivity.log("[SENDING] SMS #" + id + " -> " + phone + " (SIM SubID: " + selectedSubId + ")");
                     sendPhysicalSms(id, phone, message, serverUrl, token, selectedSubId);
 
                     if (i < array.length() - 1) {
@@ -170,10 +182,13 @@ public class GatewayService extends Service {
                 }
             }
         } catch (Exception e) {
-            lastConnected = false;
-            lastStatusSummary = "OFFLINE: " + e.getClass().getSimpleName();
+            lastTickerText = "OFFLINE: " + e.getClass().getSimpleName();
+            MainActivity.updateLiveTicker(lastTickerText);
             MainActivity.updateConnectionBadge(false, "Offline / Network Error", 0);
-            MainActivity.log("[NET-ERROR] " + e.getMessage());
+            if (!lastErrorLogged) {
+                MainActivity.log("[NET-ERROR] " + e.getMessage());
+                lastErrorLogged = true;
+            }
         }
     }
 
@@ -190,6 +205,13 @@ public class GatewayService extends Service {
 
     private void sendPhysicalSms(int id, String phone, String message, String serverUrl, String token, int subId) {
         try {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+                activeSmsIds.remove(id);
+                markSent(serverUrl, token, id, "failed");
+                MainActivity.log("[PERM-ERROR] SEND_SMS permission NOT granted! Allow in App Settings.");
+                return;
+            }
+
             SmsManager smsManager = null;
 
             if (subId != -1) {
@@ -214,7 +236,7 @@ public class GatewayService extends Service {
             if (smsManager == null) {
                 activeSmsIds.remove(id);
                 markSent(serverUrl, token, id, "failed");
-                MainActivity.log("[SMS-ERROR] SmsManager unavailable");
+                MainActivity.log("[SMS-ERROR] SmsManager unavailable on device");
                 return;
             }
 
@@ -231,6 +253,16 @@ public class GatewayService extends Service {
             }
 
             PendingIntent pi = PendingIntent.getBroadcast(this, id, sentIntent, flags);
+            pendingAckIds.add(id);
+
+            // 20-second watchdog if SIM/ROM blocks background broadcast
+            scheduler.schedule(() -> {
+                if (pendingAckIds.remove(id)) {
+                    activeSmsIds.remove(id);
+                    markSent(serverUrl, token, id, "failed");
+                    MainActivity.log("[TIMEOUT] SMS #" + id + " got no SIM response! Check Background SMS permission or SIM balance.");
+                }
+            }, 20, TimeUnit.SECONDS);
 
             ArrayList<String> parts = smsManager.divideMessage(message);
             if (parts.size() > 1) {
@@ -245,9 +277,10 @@ public class GatewayService extends Service {
             }
 
         } catch (Exception e) {
+            pendingAckIds.remove(id);
             activeSmsIds.remove(id);
             markSent(serverUrl, token, id, "failed");
-            MainActivity.log("[SMS-ERROR] " + e.getMessage());
+            MainActivity.log("[SMS-ERROR] " + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
     }
 
@@ -260,22 +293,37 @@ public class GatewayService extends Service {
                 String token = intent.getStringExtra("secret_token");
                 String phone = intent.getStringExtra("phone");
 
-                if (getResultCode() == Activity.RESULT_OK) {
+                pendingAckIds.remove(id);
+
+                int resultCode = getResultCode();
+                if (resultCode == Activity.RESULT_OK) {
                     markSent(serverUrl, token, id, "sent");
-                    MainActivity.log("[DELIVERED] SMS #" + id + " sent to " + phone);
+                    MainActivity.log("[DELIVERED] SMS #" + id + " sent to " + phone + " ✅");
                     MainActivity.countSent();
                 } else {
                     activeSmsIds.remove(id);
                     markSent(serverUrl, token, id, "failed");
-                    MainActivity.log("[DELIVERY-FAILED] SMS #" + id + " Code: " + getResultCode());
+                    MainActivity.log("[DELIVERY-FAILED] SMS #" + id + " ErrorCode=" + resultCode + " (" + explainSmsError(resultCode) + ")");
                 }
             }
         };
 
+        // RECEIVER_EXPORTED is needed on Android 13/14 so System Telephony can deliver ACTION_SMS_SENT
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(smsSentReceiver, new IntentFilter(ACTION_SMS_SENT), Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(smsSentReceiver, new IntentFilter(ACTION_SMS_SENT), Context.RECEIVER_EXPORTED);
         } else {
             registerReceiver(smsSentReceiver, new IntentFilter(ACTION_SMS_SENT));
+        }
+    }
+
+    private String explainSmsError(int code) {
+        switch (code) {
+            case SmsManager.RESULT_ERROR_GENERIC_FAILURE: return "No balance / Blocked by MIUI / Carrier reject";
+            case SmsManager.RESULT_ERROR_RADIO_OFF: return "SIM Radio / Airplane Mode";
+            case SmsManager.RESULT_ERROR_NULL_PDU: return "Invalid PDU";
+            case SmsManager.RESULT_ERROR_NO_SERVICE: return "No SIM Signal";
+            case SmsManager.RESULT_ERROR_LIMIT_EXCEEDED: return "SMS Limit Exceeded";
+            default: return "Code " + code;
         }
     }
 
@@ -296,19 +344,22 @@ public class GatewayService extends Service {
                         .build();
 
                 try (Response res = client.newCall(req).execute()) {
-                    if (!res.isSuccessful()) {
+                    if (res.isSuccessful()) {
+                        MainActivity.log("[SERVER-SYNC] SMS #" + id + " marked as '" + status + "'");
+                    } else {
                         activeSmsIds.remove(id);
+                        MainActivity.log("[SYNC-FAIL] mark-sent HTTP " + res.code());
                     }
                 }
             } catch (Exception e) {
                 activeSmsIds.remove(id);
+                MainActivity.log("[SYNC-ERR] " + e.getMessage());
             }
         }).start();
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Keep running even when user swipes/closes the app from Recents
         SharedPreferences pref = getSharedPreferences("GatewayPrefs", Context.MODE_PRIVATE);
         if (pref.getBoolean("service_running", false)) {
             Intent restartIntent = new Intent(getApplicationContext(), GatewayService.class);
