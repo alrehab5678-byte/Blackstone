@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.telephony.SmsManager;
 import androidx.core.app.NotificationCompat;
 import okhttp3.*;
@@ -37,6 +38,10 @@ public class GatewayService extends Service {
     private static final String ACTION_SMS_SENT = "com.blackstone.gateway.SMS_SENT_ACTION";
     private static final Set<Integer> activeSmsIds = Collections.synchronizedSet(new HashSet<>());
 
+    private volatile int tickCounter = 0;
+    private volatile String lastStatusSummary = "Initializing...";
+    private volatile boolean lastConnected = false;
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -61,8 +66,8 @@ public class GatewayService extends Service {
         );
 
         Notification notification = new NotificationCompat.Builder(this, "gateway_channel")
-                .setContentTitle("Blackstone OTP & SMS Gateway 🟢")
-                .setContentText("Fast 24/7 OTP Engine Running • Tap to open")
+                .setContentTitle("OTP & Pay Gateway Active 🟢")
+                .setContentText("Running 24/7 even when locked or closed")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
@@ -70,17 +75,24 @@ public class GatewayService extends Service {
                 .build();
 
         startForeground(1, notification);
-        startPolling();
+        startLiveLoop();
         return START_STICKY;
     }
 
-    private synchronized void startPolling() {
+    private synchronized void startLiveLoop() {
         if (scheduler != null && !scheduler.isShutdown()) {
             return;
         }
         scheduler = Executors.newSingleThreadScheduledExecutor();
-        // Fast 2.5 second polling for instant OTP delivery
-        scheduler.scheduleWithFixedDelay(this::fetchAndSendPendingSms, 500, 2500, TimeUnit.MILLISECONDS);
+        // Runs every 1 second so the Live Console shows status every second
+        scheduler.scheduleWithFixedDelay(() -> {
+            tickCounter++;
+            if (tickCounter % 2 == 1) {
+                fetchAndSendPendingSms();
+            } else {
+                MainActivity.log("[LIVE] " + lastStatusSummary);
+            }
+        }, 200, 1000, TimeUnit.MILLISECONDS);
     }
 
     private void fetchAndSendPendingSms() {
@@ -90,11 +102,15 @@ public class GatewayService extends Service {
         int selectedSubId = pref.getInt("selected_sub_id", -1);
 
         if (serverUrl == null || serverUrl.trim().isEmpty()) {
-            MainActivity.log("[CONFIG-ERROR] Endpoint URL is empty!");
+            lastConnected = false;
+            lastStatusSummary = "CONFIG ERROR: Endpoint URL empty";
+            MainActivity.updateConnectionBadge(false, "URL Empty", 0);
+            MainActivity.log("[ERROR] " + lastStatusSummary);
             return;
         }
         serverUrl = serverUrl.trim().replaceAll("/+$", "");
 
+        long startMs = System.currentTimeMillis();
         Request request = new Request.Builder()
                 .url(serverUrl + "/api/device/sms/pending")
                 .addHeader("X-SECRET-TOKEN", token)
@@ -103,15 +119,25 @@ public class GatewayService extends Service {
                 .build();
 
         try (Response response = client.newCall(request).execute()) {
+            long pingMs = System.currentTimeMillis() - startMs;
             int code = response.code();
 
             if (code == 401) {
+                lastConnected = false;
+                lastStatusSummary = "AUTH ERROR (401): Secret Token Mismatch";
+                MainActivity.updateConnectionBadge(false, "Token Mismatch (401)", pingMs);
                 MainActivity.log("[API-401] Secret Token Mismatch!");
                 return;
             } else if (code == 404) {
-                MainActivity.log("[API-404] Route /api/device/sms/pending not found!");
+                lastConnected = false;
+                lastStatusSummary = "ROUTE ERROR (404): API route missing";
+                MainActivity.updateConnectionBadge(false, "Route 404", pingMs);
+                MainActivity.log("[API-404] /api/device/sms/pending not found!");
                 return;
             } else if (code != 200) {
+                lastConnected = false;
+                lastStatusSummary = "SERVER ERROR (HTTP " + code + ")";
+                MainActivity.updateConnectionBadge(false, "HTTP " + code, pingMs);
                 MainActivity.log("[API-ERROR] Server HTTP " + code);
                 return;
             }
@@ -120,9 +146,10 @@ public class GatewayService extends Service {
                 String jsonData = response.body().string();
                 JSONArray array = new JSONArray(jsonData);
 
-                if (array.length() > 0) {
-                    MainActivity.log("[OTP-QUEUE] Dispatching " + array.length() + " SMS...");
-                }
+                lastConnected = true;
+                lastStatusSummary = "Connected (200 OK • " + pingMs + "ms) • Queue: " + array.length();
+                MainActivity.updateConnectionBadge(true, "Connected (" + pingMs + "ms)", pingMs);
+                MainActivity.log("[SYNC] " + lastStatusSummary);
 
                 for (int i = 0; i < array.length(); i++) {
                     JSONObject obj = array.getJSONObject(i);
@@ -134,16 +161,18 @@ public class GatewayService extends Service {
                     activeSmsIds.add(id);
 
                     phone = normalizePhoneForSim(phone);
-                    MainActivity.log("[SENDING] SMS #" + id + " -> " + phone);
+                    MainActivity.log("[SENDING] OTP SMS #" + id + " -> " + phone);
                     sendPhysicalSms(id, phone, message, serverUrl, token, selectedSubId);
 
-                    // Small 650ms spacing prevents Android/carrier rate-limit drops
                     if (i < array.length() - 1) {
                         Thread.sleep(650);
                     }
                 }
             }
         } catch (Exception e) {
+            lastConnected = false;
+            lastStatusSummary = "OFFLINE: " + e.getClass().getSimpleName();
+            MainActivity.updateConnectionBadge(false, "Offline / Network Error", 0);
             MainActivity.log("[NET-ERROR] " + e.getMessage());
         }
     }
@@ -268,22 +297,48 @@ public class GatewayService extends Service {
 
                 try (Response res = client.newCall(req).execute()) {
                     if (!res.isSuccessful()) {
-                        MainActivity.log("[MARK-WARN] HTTP " + res.code() + " for SMS #" + id);
                         activeSmsIds.remove(id);
                     }
                 }
             } catch (Exception e) {
                 activeSmsIds.remove(id);
-                MainActivity.log("[MARK-ERR] " + e.getMessage());
             }
         }).start();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Keep running even when user swipes/closes the app from Recents
+        SharedPreferences pref = getSharedPreferences("GatewayPrefs", Context.MODE_PRIVATE);
+        if (pref.getBoolean("service_running", false)) {
+            Intent restartIntent = new Intent(getApplicationContext(), GatewayService.class);
+            int flags = PendingIntent.FLAG_ONE_SHOT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent restartPendingIntent;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                restartPendingIntent = PendingIntent.getForegroundService(getApplicationContext(), 99, restartIntent, flags);
+            } else {
+                restartPendingIntent = PendingIntent.getService(getApplicationContext(), 99, restartIntent, flags);
+            }
+            AlarmManager alarmManager = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (alarmManager != null) {
+                alarmManager.setAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        SystemClock.elapsedRealtime() + 1500,
+                        restartPendingIntent
+                );
+            }
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
                     "gateway_channel",
-                    "Blackstone Gateway Service",
+                    "OTP & Pay Gateway Service",
                     NotificationManager.IMPORTANCE_HIGH
             );
             channel.setDescription("Running Gateway 24/7 background service");
