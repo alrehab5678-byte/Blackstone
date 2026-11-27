@@ -14,20 +14,28 @@ import androidx.core.app.NotificationCompat;
 import okhttp3.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class GatewayService extends Service {
-    private final OkHttpClient client = new OkHttpClient();
-    private Timer timer;
+    private final OkHttpClient client = new OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build();
+
+    private ScheduledExecutorService scheduler;
     private PowerManager.WakeLock wakeLock;
     private BroadcastReceiver smsSentReceiver;
     private static final String ACTION_SMS_SENT = "com.blackstone.gateway.SMS_SENT_ACTION";
-    private static final Set<Integer> sentSmsIds = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<Integer> activeSmsIds = Collections.synchronizedSet(new HashSet<>());
 
     @Override
     public void onCreate() {
@@ -53,8 +61,8 @@ public class GatewayService extends Service {
         );
 
         Notification notification = new NotificationCompat.Builder(this, "gateway_channel")
-                .setContentTitle("Blackstone Gateway Active 🟢")
-                .setContentText("24/7 Engine Running • Tap to open")
+                .setContentTitle("Blackstone OTP & SMS Gateway 🟢")
+                .setContentText("Fast 24/7 OTP Engine Running • Tap to open")
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentIntent(pendingIntent)
                 .setOngoing(true)
@@ -66,15 +74,13 @@ public class GatewayService extends Service {
         return START_STICKY;
     }
 
-    private void startPolling() {
-        if (timer != null) timer.cancel();
-        timer = new Timer();
-        timer.scheduleAtFixedRate(new TimerTask() {
-            @Override
-            public void run() {
-                fetchAndSendPendingSms();
-            }
-        }, 1000, 5000);
+    private synchronized void startPolling() {
+        if (scheduler != null && !scheduler.isShutdown()) {
+            return;
+        }
+        scheduler = Executors.newSingleThreadScheduledExecutor();
+        // Fast 2.5 second polling for instant OTP delivery
+        scheduler.scheduleWithFixedDelay(this::fetchAndSendPendingSms, 500, 2500, TimeUnit.MILLISECONDS);
     }
 
     private void fetchAndSendPendingSms() {
@@ -83,15 +89,16 @@ public class GatewayService extends Service {
         String token = pref.getString("secret_token", "");
         int selectedSubId = pref.getInt("selected_sub_id", -1);
 
-        if (serverUrl == null || serverUrl.isEmpty()) {
+        if (serverUrl == null || serverUrl.trim().isEmpty()) {
             MainActivity.log("[CONFIG-ERROR] Endpoint URL is empty!");
             return;
         }
-        serverUrl = serverUrl.replaceAll("/+$", "");
+        serverUrl = serverUrl.trim().replaceAll("/+$", "");
 
         Request request = new Request.Builder()
                 .url(serverUrl + "/api/device/sms/pending")
                 .addHeader("X-SECRET-TOKEN", token)
+                .addHeader("Accept", "application/json")
                 .get()
                 .build();
 
@@ -102,7 +109,7 @@ public class GatewayService extends Service {
                 MainActivity.log("[API-401] Secret Token Mismatch!");
                 return;
             } else if (code == 404) {
-                MainActivity.log("[API-404] Route not found in routes/api.php!");
+                MainActivity.log("[API-404] Route /api/device/sms/pending not found!");
                 return;
             } else if (code != 200) {
                 MainActivity.log("[API-ERROR] Server HTTP " + code);
@@ -114,7 +121,7 @@ public class GatewayService extends Service {
                 JSONArray array = new JSONArray(jsonData);
 
                 if (array.length() > 0) {
-                    MainActivity.log("[POLL] Found " + array.length() + " pending SMS in queue!");
+                    MainActivity.log("[OTP-QUEUE] Dispatching " + array.length() + " SMS...");
                 }
 
                 for (int i = 0; i < array.length(); i++) {
@@ -123,12 +130,17 @@ public class GatewayService extends Service {
                     String phone = obj.getString("phone").trim();
                     String message = obj.getString("message");
 
-                    if (sentSmsIds.contains(id)) continue;
-                    sentSmsIds.add(id);
+                    if (activeSmsIds.contains(id)) continue;
+                    activeSmsIds.add(id);
 
-                    phone = phone.replaceAll("[^0-9+]", "");
-                    MainActivity.log("[DISPATCHING] Sending SMS ID #" + id + " to " + phone);
+                    phone = normalizePhoneForSim(phone);
+                    MainActivity.log("[SENDING] SMS #" + id + " -> " + phone);
                     sendPhysicalSms(id, phone, message, serverUrl, token, selectedSubId);
+
+                    // Small 650ms spacing prevents Android/carrier rate-limit drops
+                    if (i < array.length() - 1) {
+                        Thread.sleep(650);
+                    }
                 }
             }
         } catch (Exception e) {
@@ -136,12 +148,30 @@ public class GatewayService extends Service {
         }
     }
 
+    private String normalizePhoneForSim(String raw) {
+        String cleaned = raw.replaceAll("[^0-9+]", "");
+        if (cleaned.startsWith("8801") && cleaned.length() == 13) {
+            return "0" + cleaned.substring(2);
+        }
+        if (cleaned.startsWith("+8801") && cleaned.length() == 14) {
+            return "0" + cleaned.substring(3);
+        }
+        return cleaned;
+    }
+
     private void sendPhysicalSms(int id, String phone, String message, String serverUrl, String token, int subId) {
         try {
             SmsManager smsManager = null;
 
-            if (subId != -1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                smsManager = SmsManager.getSmsManagerForSubscriptionId(subId);
+            if (subId != -1) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    SmsManager defaultMgr = getSystemService(SmsManager.class);
+                    if (defaultMgr != null) {
+                        smsManager = defaultMgr.createForSubscriptionId(subId);
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    smsManager = SmsManager.getSmsManagerForSubscriptionId(subId);
+                }
             }
 
             if (smsManager == null) {
@@ -150,6 +180,13 @@ public class GatewayService extends Service {
                 } else {
                     smsManager = SmsManager.getDefault();
                 }
+            }
+
+            if (smsManager == null) {
+                activeSmsIds.remove(id);
+                markSent(serverUrl, token, id, "failed");
+                MainActivity.log("[SMS-ERROR] SmsManager unavailable");
+                return;
             }
 
             Intent sentIntent = new Intent(ACTION_SMS_SENT);
@@ -179,6 +216,7 @@ public class GatewayService extends Service {
             }
 
         } catch (Exception e) {
+            activeSmsIds.remove(id);
             markSent(serverUrl, token, id, "failed");
             MainActivity.log("[SMS-ERROR] " + e.getMessage());
         }
@@ -198,8 +236,9 @@ public class GatewayService extends Service {
                     MainActivity.log("[DELIVERED] SMS #" + id + " sent to " + phone);
                     MainActivity.countSent();
                 } else {
+                    activeSmsIds.remove(id);
                     markSent(serverUrl, token, id, "failed");
-                    MainActivity.log("[DELIVERY-FAILED] Code: " + getResultCode());
+                    MainActivity.log("[DELIVERY-FAILED] SMS #" + id + " Code: " + getResultCode());
                 }
             }
         };
@@ -218,15 +257,25 @@ public class GatewayService extends Service {
                 json.put("id", id);
                 json.put("status", status);
 
-                RequestBody body = RequestBody.create(json.toString(), MediaType.parse("application/json; charset=utf-8"));
+                RequestBody body = RequestBody.create(
+                        json.toString(), MediaType.parse("application/json; charset=utf-8")
+                );
                 Request req = new Request.Builder()
                         .url(serverUrl + "/api/device/sms/mark-sent")
                         .addHeader("X-SECRET-TOKEN", token)
                         .post(body)
                         .build();
 
-                client.newCall(req).execute().close();
-            } catch (Exception ignored) {}
+                try (Response res = client.newCall(req).execute()) {
+                    if (!res.isSuccessful()) {
+                        MainActivity.log("[MARK-WARN] HTTP " + res.code() + " for SMS #" + id);
+                        activeSmsIds.remove(id);
+                    }
+                }
+            } catch (Exception e) {
+                activeSmsIds.remove(id);
+                MainActivity.log("[MARK-ERR] " + e.getMessage());
+            }
         }).start();
     }
 
@@ -247,7 +296,9 @@ public class GatewayService extends Service {
 
     @Override
     public void onDestroy() {
-        if (timer != null) timer.cancel();
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+        }
         if (smsSentReceiver != null) {
             try {
                 unregisterReceiver(smsSentReceiver);
