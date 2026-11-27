@@ -345,10 +345,22 @@ public class GatewayService extends Service {
 
                 try (Response res = client.newCall(req).execute()) {
                     if (res.isSuccessful()) {
-                        MainActivity.log("[SERVER-SYNC] SMS #" + id + " marked as '" + status + "'");
-                    } else {
+                    
                         activeSmsIds.remove(id);
-                        MainActivity.log("[SYNC-FAIL] mark-sent HTTP " + res.code());
+                        pendingAckIds.remove(id);
+                    
+                        MainActivity.log(
+                            "[SERVER-SYNC] SMS #" + id +
+                            " marked as '" + status + "'"
+                        );
+                    
+                    } else {
+                    
+                        activeSmsIds.remove(id);
+                    
+                        MainActivity.log(
+                            "[SYNC-FAIL] mark-sent HTTP " + res.code()
+                        );
                     }
                 }
             } catch (Exception e) {
